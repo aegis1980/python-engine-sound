@@ -8,12 +8,20 @@ for as long as the heartbeat keeps coming.
 Polyphony Digital does not document this. The layout and encryption follow the
 community reverse engineering in Nenkai/PDTools (PDTools.SimulatorInterface)
 and MacManley/gt7-udp.
+
+The packet names the car only by number. The names in gt7_data/ come from
+ddm999/gt7info (MIT-0) and lag each game update by a few weeks; refresh them
+with:  python src/gt7.py update-cars
 """
+import csv
+import functools
 import json
 import socket
 import struct
+import sys
 import threading
 import time
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +43,10 @@ PACKET_SIZE = 0x128      # 296 bytes
 ON_TRACK, PAUSED, LOADING, IN_GEAR, HAS_TURBO, REV_LIMITER = (1 << bit for bit in range(6))
 
 SETTINGS_FILE = Path(__file__).with_name("gt7.json")  # remembers the console's address
+
+CAR_DATA_DIR = Path(__file__).with_name("gt7_data")
+CAR_DATA_SOURCE = "https://raw.githubusercontent.com/ddm999/gt7info/web-new/_data/db/"
+CAR_DATA_FILES = {"cars.csv": "ID,ShortName,Maker", "maker.csv": "ID,Name,Country"}
 
 
 def decrypt(packet):
@@ -62,6 +74,9 @@ class Telemetry:
     gear: int            # 0 is reverse
     suggested_gear: int  # 15 when the game suggests none
     flags: int
+    shift_rpm: int       # the game's rev indicator starts flashing here
+    redline: int         # and this is the limit it flashes up to
+    car_id: int          # see car_name(); the gear-ratio array can overrun into it on cars with 9+ gears
 
     @property
     def driving(self):
@@ -74,9 +89,42 @@ def parse(plain, received_at):
     (rpm,) = struct.unpack_from("<f", plain, 0x3C)
     (speed,) = struct.unpack_from("<f", plain, 0x4C)  # metres per second
     (packet_id,) = struct.unpack_from("<i", plain, 0x70)
+    shift_rpm, redline = struct.unpack_from("<hh", plain, 0x88)
     flags, gears, throttle, brake = struct.unpack_from("<HBBB", plain, 0x8E)
+    (car_id,) = struct.unpack_from("<i", plain, 0x124)
     return Telemetry(received_at, packet_id, rpm, speed * 3.6, throttle / 255.0, brake / 255.0,
-                     gears & 0x0F, gears >> 4, flags)
+                     gears & 0x0F, gears >> 4, flags, shift_rpm, redline, car_id)
+
+
+@functools.lru_cache(maxsize=None)
+def _car_names():
+    """Car ID to 'Maker Name' for every car in gt7_data/, or an empty dict without the files."""
+    try:
+        with open(CAR_DATA_DIR / "maker.csv", encoding="utf-8", newline="") as file:
+            makers = {row["ID"]: row["Name"] for row in csv.DictReader(file)}
+        with open(CAR_DATA_DIR / "cars.csv", encoding="utf-8", newline="") as file:
+            return {int(row["ID"]): f"{makers.get(row['Maker'], '')} {row['ShortName']}".strip()
+                    for row in csv.DictReader(file)}
+    except (OSError, KeyError, ValueError):
+        return {}
+
+
+def car_name(car_id):
+    """The car's name, such as "Lexus LFA '10", or None if the ID is not in the table."""
+    return _car_names().get(car_id)
+
+
+def update_car_list():
+    """Download the latest car tables from ddm999/gt7info into gt7_data/."""
+    CAR_DATA_DIR.mkdir(exist_ok=True)
+    for name, header in CAR_DATA_FILES.items():
+        with urllib.request.urlopen(CAR_DATA_SOURCE + name, timeout=30) as response:
+            text = response.read().decode("utf-8")
+        if text.splitlines()[0].strip() != header:
+            raise ValueError(f"{name} from {CAR_DATA_SOURCE} no longer starts with '{header}'")
+        (CAR_DATA_DIR / name).write_text(text, encoding="utf-8", newline="")
+    _car_names.cache_clear()
+    return len(_car_names())
 
 
 def broadcast_addresses():
@@ -200,3 +248,10 @@ class GT7Client:
             self.console = host  # when searching, the first console to answer is the one
             self.telemetry = parse(plain, time.monotonic())
             window_packets += 1
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["update-cars"]:
+        print(f"Car list updated: {update_car_list()} cars in {CAR_DATA_DIR}")
+    else:
+        print("Usage: python src/gt7.py update-cars")

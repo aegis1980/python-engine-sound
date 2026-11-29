@@ -19,12 +19,12 @@ from tkinter import messagebox
 import numpy as np
 import sounddevice as sd
 
-from gt7 import TELEMETRY_PORT, GT7Client, load_console, save_console
+from gt7 import TELEMETRY_PORT, GT7Client, car_name, load_console, save_console
 from sound import (BANK_CYLINDERS, CHANNEL_CYLINDERS, TUNING_FILE, EngineVoice, ExhaustSource,
                    amp_map_trim, find_realtek_7_1_device)
 
 IDLE_RPM = 1000.0
-REDLINE_RPM = 9000.0
+REDLINE_RPM = 9000.0  # the LFA's; a car from GT7 brings its own
 CRANK_RPM = 250.0
 CRANK_TIME = 0.7      # seconds on the starter before the engine catches
 MAX_DECEL = 6000.0    # rpm/s the engine sheds with the throttle closed
@@ -58,6 +58,7 @@ class EngineSim:
         self.ignition = False
         self.muted = False     # fades to silence within one block; set before closing the stream
         self.rpm = 0.0
+        self.redline = REDLINE_RPM  # where full throttle takes the engine on the controls
         # Anything whose engine_input() returns (rpm, throttle) or None, such as a
         # GT7Client. While it returns values the engine follows them, not the controls.
         self.game = None
@@ -141,7 +142,7 @@ class EngineSim:
             self._wander += (IDLE_WANDER_RPM * math.sqrt(2.0 * step) * random.gauss(0.0, 1.0)
                              - self._wander * step)
             target = min(IDLE_RPM + flare + self._wander * (1.0 - throttle)
-                         + throttle * (REDLINE_RPM - IDLE_RPM), REDLINE_RPM)
+                         + throttle * (self.redline - IDLE_RPM), self.redline)
             max_accel = 4000.0 + 12000.0 * throttle
             self._run_time += dt
 
@@ -201,7 +202,7 @@ FONT = "Segoe UI"
 PANEL_WIDTH = 440
 THROTTLE_WIDTH, THROTTLE_HEIGHT = 64, 220
 
-REDZONE_RPM = 8000.0  # where the dial markings turn red
+DIAL_HEADROOM = 1.1   # the dial runs on past the redline by this much, to the next thousand
 DIAL_SIZE = 300
 DIAL_START, DIAL_SWEEP = 225.0, 270.0  # needle angle at 0 rpm; degrees swept clockwise to redline
 TICK_RADIUS = 132     # outer end of the tick marks
@@ -508,8 +509,11 @@ class GT7Panel:
         self.button = flat_button(top, "Connect", self.toggle, font=(FONT, 10), width=11)
         self.button.pack(side="left", padx=8)
 
+        self.car = tk.Label(self.frame, font=(FONT, 11, "bold"), bg=BG, fg=TEXT)
+        self.car.pack(anchor="w", pady=(8, 0))
+
         tiles = tk.Frame(self.frame, bg=BG)
-        tiles.pack(anchor="w", pady=(10, 0))
+        tiles.pack(anchor="w", pady=(4, 0))
         self._values = {}
         for key, label in self.READOUTS:
             tile = tk.Frame(tiles, bg=BG, width=SCOPE_WIDTH // len(self.READOUTS), height=48)
@@ -546,6 +550,7 @@ class GT7Panel:
         if self.client is None:
             return
         self.engine.game = None
+        self.engine.redline = REDLINE_RPM
         self.client.stop()
         self.client = None
         self.button.config(text="Connect")
@@ -565,9 +570,16 @@ class GT7Panel:
         telemetry = client.live() if client is not None else None
 
         if telemetry is None:
+            self.car.config(text="-")
             for value in self._values.values():
                 value.config(text="-")
         else:
+            # The car's own rev range: for the dial, and for the controls after GT7 goes quiet.
+            if 1000 <= telemetry.redline <= 25000:
+                self.engine.redline = float(telemetry.redline)
+            name = car_name(telemetry.car_id) or f"Unknown car (ID {telemetry.car_id})"
+            self.car.config(text=f"{name}   redline {telemetry.redline:,} rpm")
+
             gear = "R" if telemetry.gear == 0 else str(telemetry.gear)
             for key, text in (("speed", f"{telemetry.speed_kmh:.0f}"), ("gear", gear),
                               ("rpm", f"{telemetry.rpm:,.0f}"),
@@ -684,10 +696,9 @@ class ControlPanel:
         self._frames = 0
         self._refresh()
 
-    @staticmethod
-    def _dial_point(rpm, radius):
+    def _dial_point(self, rpm, radius):
         """Canvas position `radius` pixels from the hub, in the direction the needle points at `rpm`."""
-        angle = math.radians(DIAL_START - DIAL_SWEEP * rpm / REDLINE_RPM)
+        angle = math.radians(DIAL_START - DIAL_SWEEP * rpm / self.dial_max)
         centre = DIAL_SIZE / 2
         return centre + radius * math.cos(angle), centre - radius * math.sin(angle)
 
@@ -695,31 +706,41 @@ class ControlPanel:
         dial, centre = self.dial, DIAL_SIZE / 2
         dial.create_oval(circle_box(centre, centre, centre - 4), fill=DIAL_FACE,
                          outline=DIAL_BEZEL, width=3)
-
-        # Scale arc with a red band from the red zone up to the redline. Canvas arcs
-        # run anticlockwise, so both start from the redline end of the scale.
-        scale_end = DIAL_START - DIAL_SWEEP
-        dial.create_arc(circle_box(centre, centre, TICK_RADIUS), start=scale_end,
-                        extent=DIAL_SWEEP, style="arc", outline=MUTED, width=2)
-        dial.create_arc(circle_box(centre, centre, TICK_RADIUS - 3), start=scale_end,
-                        extent=DIAL_SWEEP * (REDLINE_RPM - REDZONE_RPM) / REDLINE_RPM,
-                        style="arc", outline=RED, width=7)
-
-        for rpm in range(0, int(REDLINE_RPM) + 1, 500):
-            major = rpm % 1000 == 0
-            colour = RED if rpm >= REDZONE_RPM else TEXT if major else MUTED
-            dial.create_line(*self._dial_point(rpm, TICK_RADIUS - (16 if major else 8)),
-                             *self._dial_point(rpm, TICK_RADIUS),
-                             fill=colour, width=3 if major else 1)
-            if major:
-                dial.create_text(*self._dial_point(rpm, TICK_RADIUS - 34), text=str(rpm // 1000),
-                                 fill=colour, font=(FONT, 15, "bold"))
-
         dial.create_text(centre, centre - 50, text="x1000 r/min", fill=MUTED, font=(FONT, 9))
         self.readout = dial.create_text(centre, centre + 98, fill=TEXT,
                                         font=("Consolas", 22, "bold"))
         self.needle = dial.create_polygon(0, 0, 0, 0, 0, 0, 0, 0, fill=AMBER)
         dial.create_oval(circle_box(centre, centre, 12), fill=PANEL, outline=DIAL_BEZEL, width=2)
+        self.redline = None
+        self._draw_scale(self.engine.redline)
+
+    def _draw_scale(self, redline):
+        """Mark the dial for an engine that redlines at `redline` rpm (replacing any marks there)."""
+        self.redline = redline
+        self.dial_max = math.ceil(redline * DIAL_HEADROOM / 1000.0) * 1000.0
+        label_step = 1000 if self.dial_max <= 12000 else 2000
+        dial, centre = self.dial, DIAL_SIZE / 2
+        dial.delete("scale")
+
+        # Scale arc with a red band from the redline to the end. Canvas arcs run
+        # anticlockwise, so both start from the top end of the scale.
+        scale_end = DIAL_START - DIAL_SWEEP
+        dial.create_arc(circle_box(centre, centre, TICK_RADIUS), start=scale_end,
+                        extent=DIAL_SWEEP, style="arc", outline=MUTED, width=2, tags="scale")
+        dial.create_arc(circle_box(centre, centre, TICK_RADIUS - 3), start=scale_end,
+                        extent=DIAL_SWEEP * (self.dial_max - redline) / self.dial_max,
+                        style="arc", outline=RED, width=7, tags="scale")
+
+        for rpm in range(0, int(self.dial_max) + 1, label_step // 2):
+            major = rpm % label_step == 0
+            colour = RED if rpm >= redline else TEXT if major else MUTED
+            dial.create_line(*self._dial_point(rpm, TICK_RADIUS - (16 if major else 8)),
+                             *self._dial_point(rpm, TICK_RADIUS),
+                             fill=colour, width=3 if major else 1, tags="scale")
+            if major:
+                dial.create_text(*self._dial_point(rpm, TICK_RADIUS - 34), text=str(rpm // 1000),
+                                 fill=colour, font=(FONT, 15, "bold"), tags="scale")
+        dial.tag_lower("scale", self.readout)  # under the readout, needle and hub
 
     def _draw_ignition(self, parent):
         """Round engine start/stop button. The ring around its face lights while the ignition is on."""
@@ -773,9 +794,11 @@ class ControlPanel:
         self.ignition.itemconfig(self.ignition_face, fill=RED if on else RED_UNLIT)
 
     def _refresh(self):
-        rpm = min(self.engine.rpm, REDLINE_RPM)
+        if self.engine.redline != self.redline:
+            self._draw_scale(self.engine.redline)
+        rpm = min(self.engine.rpm, self.dial_max)
         self.dial.itemconfig(self.readout, text=f"{round(rpm, -1):,.0f}",
-                             fill=RED if rpm >= REDZONE_RPM else TEXT)
+                             fill=RED if rpm >= self.redline else TEXT)
 
         # Tapered needle: tip, one side of the hub, tail, other side of the hub.
         centre = DIAL_SIZE / 2
