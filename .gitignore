@@ -1,6 +1,9 @@
 #aio
 CLAUDE.md
 
+# PS5 address remembered by the control panel (differs per machine and network)
+src/gt7.json
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

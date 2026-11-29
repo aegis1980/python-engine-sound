@@ -1,0 +1,13 @@
+{
+  "blowdown_seconds": 0.0005,
+  "blowdown_at_idle": 0.4,
+  "displacement_level": 0.25,
+  "displacement_deg": 240.0,
+  "firing_variation": 0.08,
+  "firing_jitter_seconds": 0.0001,
+  "cylinder_spread": 0.05,
+  "flow_noise": 0.1,
+  "hiss_low_hz": 800.0,
+  "hiss_high_hz": 5000.0,
+  "dc_block_hz": 20.0
+}
